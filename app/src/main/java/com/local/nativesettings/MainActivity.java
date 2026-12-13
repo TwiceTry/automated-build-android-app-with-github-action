@@ -37,34 +37,32 @@ import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.URLDecoder;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
- * Generic system-settings trampoline and device diagnostics tool for TV boxes.
+ * Generic system-settings trampoline and remote diagnostics agent for TV boxes.
  *
- * Why this exists: many OTT / carrier TV boxes strip the MAIN+LAUNCHER entry of
- * the stock AOSP Settings app, so it never appears on the home screen. This APK
- * declares its own launcher entry and then forwards the user into the real
- * Settings app.
+ * Runs on Android 4.4 (API 19) / armeabi-v7a. Pure framework, no AndroidX.
  *
- * Difference from the single-target version: settings package/class names vary
- * wildly across vendors (com.android.settings, com.android.tv.settings,
- * com.sumavision.settings, com.wasu.settings, ...). So instead of hardcoding one
- * target we:
- *   1. try a static candidate list,
- *   2. dynamically enumerate every activity that answers ACTION_SETTINGS,
- *   3. scan every package whose name contains "setting",
- *   4. and finally fall back to a built-in diagnostics page plus a read-only
- *      LAN HTTP endpoint that exports device info -- useful when adb is not
- *      available.
+ * UI: opens native Settings by probing many vendor component names.
+ * HTTP (port 8099), read-mostly, for driving the box without adb:
+ *   GET /info                       device and system report
+ *   GET /apps                       installed packages
+ *   GET /ping                       liveness
+ *   GET /cands                      settings candidate components
+ *   GET /activities?pkg=PKG         all activities of a package (exported/enabled)
+ *   GET /launch?cmp=pkg/cls         launch an arbitrary component, report result
+ *   GET /start?action=ACTION        launch by intent action
  *
- * NOTE: source is intentionally pure ASCII (all UI strings are \\u escapes) so
- * that it survives any transport / encoding mangling.
+ * Source is pure ASCII on purpose so it survives any transport encoding.
  */
 public class MainActivity extends Activity {
 
@@ -76,7 +74,6 @@ public class MainActivity extends Activity {
     private ScrollView outputScroll;
     private volatile boolean httpRunning = false;
 
-    // UI strings, kept as ASCII escapes on purpose.
     private static final String S_TITLE = "\u7cfb\u7edf\u8bbe\u7f6e / \u8bbe\u5907\u8bca\u65ad";
     private static final String S_B1 = "\u2460 \u6253\u5f00\u7cfb\u7edf\u8bbe\u7f6e\uff08\u81ea\u52a8\u63a2\u6d4b\uff09";
     private static final String S_B2 = "\u2461 \u679a\u4e3e\u53ef\u7528\u8bbe\u7f6e\u5165\u53e3";
@@ -87,30 +84,29 @@ public class MainActivity extends Activity {
 
     /** Common vendor settings entries, ordered by hit probability. */
     private static final String[][] STATIC_CANDIDATES = {
-            // AOSP / generic
             {"com.android.settings", "com.android.settings.Settings"},
             {"com.android.settings", "com.android.settings.SettingsActivity"},
             {"com.android.settings", "com.android.settings.MainSettings"},
-            // Android TV stock
+            {"com.android.settings", "com.android.settings.SubSettings"},
+            {"com.android.settings", "com.android.settings.HWSettings"},
             {"com.android.tv.settings", "com.android.tv.settings.MainSettings"},
             {"com.android.tv.settings", "com.android.tv.settings.TvSettingsActivity"},
-            // SoC / ODM vendors
+            {"com.droidlogic.tvsettings", "com.droidlogic.tvsettings.MainActivity"},
+            {"com.droidlogic.settings", "com.droidlogic.settings.MainActivity"},
+            {"com.amlogic.settings", "com.amlogic.settings.Settings"},
             {"com.sumavision.settings", "com.sumavision.settings.Settings"},
             {"com.sumavision.settings", "com.sumavision.settings.MainActivity"},
             {"com.sumavision.tvsettings", "com.sumavision.tvsettings.Settings"},
             {"com.wasu.settings", "com.wasu.settings.Settings"},
             {"cn.com.wasu.settings", "cn.com.wasu.settings.Settings"},
             {"com.hisense.settings", "com.hisense.settings.Settings"},
+            {"com.huawei.ma", "com.huawei.ma.MainActivity"},
             {"com.mstar.android.settings", "com.mstar.android.settings.Settings"},
             {"com.mediatek.settings", "com.mediatek.settings.Settings"},
-            {"com.amlogic.settings", "com.amlogic.settings.Settings"},
-            {"com.droidlogic.tvsettings", "com.droidlogic.tvsettings.MainActivity"},
-            {"com.huawei.tvsettings", "com.huawei.tvsettings.MainActivity"},
             {"com.zte.settings", "com.zte.settings.Settings"},
             {"com.skyworth.settings", "com.skyworth.settings.Settings"},
             {"com.tcl.settings", "com.tcl.settings.Settings"},
-            // last resort
-            {"com.android.settings", "com.android.settings.SubSettings"},
+            {"com.dangbei.tvlauncher", "com.dangbei.tvlauncher.setting.SettingsActivity"},
     };
 
     @Override
@@ -229,6 +225,15 @@ public class MainActivity extends Activity {
 
     // --------------------------------------------------- settings probing
 
+    private boolean componentExists(ComponentName cn) {
+        try {
+            getPackageManager().getActivityInfo(cn, 0);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     private List<ComponentName> collectCandidates() {
         Set<ComponentName> out = new LinkedHashSet<ComponentName>();
         PackageManager pm = getPackageManager();
@@ -236,11 +241,7 @@ public class MainActivity extends Activity {
         for (int i = 0; i < STATIC_CANDIDATES.length; i++) {
             String[] c = STATIC_CANDIDATES[i];
             ComponentName cn = new ComponentName(c[0], c[1]);
-            try {
-                pm.getActivityInfo(cn, 0);
-                out.add(cn);
-            } catch (Throwable ignored) {
-            }
+            if (componentExists(cn)) out.add(cn);
         }
 
         try {
@@ -262,13 +263,14 @@ public class MainActivity extends Activity {
             for (int i = 0; i < pkgs.size(); i++) {
                 PackageInfo pi = pkgs.get(i);
                 if (pi.packageName == null) continue;
-                if (pi.packageName.toLowerCase().indexOf("setting") < 0) continue;
+                String low = pi.packageName.toLowerCase();
+                if (low.indexOf("setting") < 0 && low.indexOf("launcher") < 0) continue;
                 if (pi.activities == null) continue;
                 for (int j = 0; j < pi.activities.length; j++) {
                     ActivityInfo ai = pi.activities[j];
                     if (!ai.exported || ai.name == null) continue;
                     if (ai.name.endsWith(".Settings")
-                            || ai.name.endsWith("SettingsActivity")
+                            || ai.name.indexOf("Setting") >= 0
                             || ai.name.endsWith("MainSettings")
                             || ai.name.endsWith("MainActivity")) {
                         out.add(new ComponentName(pi.packageName, ai.name));
@@ -289,6 +291,31 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             return false;
         }
+    }
+
+    /** Launch on the UI thread and report whether it worked. Safe from any thread. */
+    private boolean startSync(final Intent intent) {
+        final boolean[] ok = new boolean[] { false };
+        final CountDownLatch latch = new CountDownLatch(1);
+        runOnUiThread(new Runnable() {
+            public void run() {
+                try {
+                    Intent i = new Intent(intent);
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                    ok[0] = true;
+                } catch (Throwable t) {
+                    ok[0] = false;
+                } finally {
+                    latch.countDown();
+                }
+            }
+        });
+        try {
+            latch.await(6, TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {
+        }
+        return ok[0];
     }
 
     private void probeAndLaunch() {
@@ -335,19 +362,6 @@ public class MainActivity extends Activity {
                 ComponentName cn = cands.get(i);
                 sb.append(String.format("%2d. %s/%s\n", i + 1, cn.getPackageName(), cn.getClassName()));
             }
-        }
-        sb.append("\n=== packages containing 'setting' ===\n");
-        try {
-            List<PackageInfo> all = getPackageManager().getInstalledPackages(0);
-            for (int i = 0; i < all.size(); i++) {
-                PackageInfo pi = all.get(i);
-                if (pi.packageName.toLowerCase().indexOf("setting") >= 0) {
-                    sb.append("  ").append(pi.packageName).append("  v")
-                            .append(String.valueOf(pi.versionName)).append('\n');
-                }
-            }
-        } catch (Throwable t) {
-            sb.append("  enum failed: ").append(String.valueOf(t)).append('\n');
         }
         append(sb.toString());
         setStatus("candidates: " + cands.size());
@@ -401,7 +415,6 @@ public class MainActivity extends Activity {
     }
 
     private String getAbi() {
-        // API 19 compatible: Build.CPU_ABI is deprecated but always present.
         try {
             String abi = Build.CPU_ABI;
             String abi2 = Build.CPU_ABI2;
@@ -420,6 +433,8 @@ public class MainActivity extends Activity {
             for (int i = 0; i < nifs.size(); i++) {
                 NetworkInterface nif = nifs.get(i);
                 if (nif.isLoopback() || !nif.isUp()) continue;
+                String name = nif.getName();
+                if (name != null && name.startsWith("p2p")) continue;
                 List<InetAddress> addrs = Collections.list(nif.getInetAddresses());
                 for (int j = 0; j < addrs.size(); j++) {
                     InetAddress a = addrs.get(j);
@@ -461,9 +476,6 @@ public class MainActivity extends Activity {
         try {
             sb.append("CODENAME    : ").append(Build.VERSION.CODENAME).append('\n');
             sb.append("INCREMENTAL : ").append(Build.VERSION.INCREMENTAL).append('\n');
-        } catch (Throwable ignored) { }
-        try {
-            sb.append("SEC_PATCH   : ").append(Build.VERSION.SECURITY_PATCH).append('\n');
         } catch (Throwable ignored) { }
 
         sb.append("\n=== CPU ===\n");
@@ -599,9 +611,7 @@ public class MainActivity extends Activity {
                     httpRunning = true;
                     setStatus("http running: http://" + ip + ":" + HTTP_PORT + "/info");
                     append("\n[HTTP] listening 0.0.0.0:" + HTTP_PORT + "\n");
-                    append("[HTTP] GET /info   device report\n");
-                    append("[HTTP] GET /apps   installed packages\n");
-                    append("[HTTP] GET /ping   liveness\n");
+                    append("[HTTP] /info /apps /cands /activities?pkg= /launch?cmp= /start?action= /ping\n");
                     while (true) {
                         Socket s = ss.accept();
                         try {
@@ -622,23 +632,120 @@ public class MainActivity extends Activity {
         t.start();
     }
 
+    private static String param(String query, String key) {
+        if (query == null || query.length() == 0) return null;
+        String[] parts = query.split("&");
+        for (int i = 0; i < parts.length; i++) {
+            int eq = parts[i].indexOf('=');
+            if (eq <= 0) continue;
+            String k = parts[i].substring(0, eq);
+            if (!k.equals(key)) continue;
+            String v = parts[i].substring(eq + 1);
+            try {
+                return URLDecoder.decode(v, "UTF-8");
+            } catch (Throwable t) {
+                return v;
+            }
+        }
+        return null;
+    }
+
+    private String dumpActivities(String pkg) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(
+                    pkg, PackageManager.GET_ACTIVITIES);
+            sb.append("package: ").append(pkg)
+                    .append("  version=").append(String.valueOf(pi.versionName)).append('\n');
+            if (pi.activities == null || pi.activities.length == 0) {
+                sb.append("(no activities)\n");
+            } else {
+                for (int i = 0; i < pi.activities.length; i++) {
+                    ActivityInfo ai = pi.activities[i];
+                    sb.append(String.format("%-58s exported=%s enabled=%s",
+                            ai.name, String.valueOf(ai.exported), String.valueOf(ai.enabled)))
+                            .append('\n');
+                }
+            }
+        } catch (Throwable t) {
+            sb.append("ERR ").append(String.valueOf(t)).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private String dumpServices(String pkg) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(pkg, 0);
+            android.content.pm.ServiceInfo[] svcs = pi.services;
+            if (svcs == null || svcs.length == 0) {
+                sb.append("(no services)\n");
+            } else {
+                for (int i = 0; i < svcs.length; i++) {
+                    sb.append(svcs[i].name).append('\n');
+                }
+            }
+        } catch (Throwable t) {
+            sb.append("ERR ").append(String.valueOf(t)).append('\n');
+        }
+        return sb.toString();
+    }
+
     private void handleHttp(Socket s) {
         String body;
         try {
+            s.setSoTimeout(8000);
             InputStream in = s.getInputStream();
             StringBuilder reqLine = new StringBuilder();
             int c;
-            while ((c = in.read()) != -1) {
+            int guard = 0;
+            while ((c = in.read()) != -1 && guard++ < 4096) {
                 if (c == '\n') break;
                 if (c != '\r') reqLine.append((char) c);
             }
             String path = "/";
+            String query = "";
             String[] parts = reqLine.toString().split(" ");
             if (parts.length >= 2) path = parts[1];
             int idx = path.indexOf('?');
-            if (idx > 0) path = path.substring(0, idx);
+            if (idx >= 0) {
+                query = path.substring(idx + 1);
+                path = path.substring(0, idx);
+            }
 
-            if (path.startsWith("/apps")) {
+            if (path.startsWith("/activities")) {
+                String pkg = param(query, "pkg");
+                body = pkg == null ? "usage: /activities?pkg=PACKAGE\n" : dumpActivities(pkg);
+            } else if (path.startsWith("/services")) {
+                String pkg = param(query, "pkg");
+                body = pkg == null ? "usage: /services?pkg=PACKAGE\n" : dumpServices(pkg);
+            } else if (path.startsWith("/launch")) {
+                String cmp = param(query, "cmp");
+                if (cmp == null) {
+                    body = "usage: /launch?cmp=pkg/cls\n";
+                } else {
+                    int slash = cmp.indexOf('/');
+                    if (slash <= 0) {
+                        body = "bad cmp: " + cmp + "\n";
+                    } else {
+                        String pkg = cmp.substring(0, slash);
+                        String cls = cmp.substring(slash + 1);
+                        if (cls.startsWith(".")) cls = pkg + cls;
+                        Intent i = new Intent();
+                        i.setComponent(new ComponentName(pkg, cls));
+                        boolean ok = startSync(i);
+                        body = (ok ? "launched OK : " : "launch FAIL: ") + pkg + "/" + cls + "\n";
+                    }
+                }
+            } else if (path.startsWith("/start")) {
+                String action = param(query, "action");
+                if (action == null) {
+                    body = "usage: /start?action=android.settings.SETTINGS\n";
+                } else {
+                    boolean ok = startSync(new Intent(action));
+                    body = (ok ? "started OK : " : "start FAIL: ") + action + "\n";
+                }
+            } else if (path.startsWith("/apps")) {
                 StringBuilder sb = new StringBuilder();
                 List<PackageInfo> all = getPackageManager().getInstalledPackages(0);
                 for (int i = 0; i < all.size(); i++) {
@@ -648,6 +755,16 @@ public class MainActivity extends Activity {
                     sb.append(system ? "S " : "U ").append(pi.packageName)
                             .append(' ').append(String.valueOf(pi.versionName)).append('\n');
                 }
+                body = sb.toString();
+            } else if (path.startsWith("/cands")) {
+                StringBuilder sb = new StringBuilder();
+                List<ComponentName> cands = collectCandidates();
+                for (int i = 0; i < cands.size(); i++) {
+                    ComponentName cn = cands.get(i);
+                    sb.append(i + 1).append(". ").append(cn.getPackageName())
+                            .append('/').append(cn.getClassName()).append('\n');
+                }
+                if (sb.length() == 0) sb.append("(none)\n");
                 body = sb.toString();
             } else if (path.startsWith("/ping")) {
                 body = "pong " + System.currentTimeMillis() + "\n";
@@ -669,6 +786,16 @@ public class MainActivity extends Activity {
                     + "Connection: close\r\n\r\n").getBytes("UTF-8"));
             out.write(b);
             out.flush();
+            try { s.shutdownOutput(); } catch (Throwable ignored) { }
+            // Drain whatever the peer still had queued, otherwise close() emits RST
+            // and the tail of our response can be discarded.
+            try {
+                s.setSoTimeout(400);
+                byte[] drain = new byte[1024];
+                InputStream din = s.getInputStream();
+                int guard2 = 0;
+                while (din.read(drain) > 0 && guard2++ < 64) { }
+            } catch (Throwable ignored) { }
         } catch (IOException ignored) {
         } catch (Throwable ignored) {
         } finally {
