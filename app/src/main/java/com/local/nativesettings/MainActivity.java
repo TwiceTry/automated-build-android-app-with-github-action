@@ -662,14 +662,19 @@ public class MainActivity extends Activity {
             body = "ERR " + String.valueOf(e) + "\n";
         }
 
-        byte[] b = body.getBytes("UTF-8");
-        OutputStream out = s.getOutputStream();
-        out.write(("HTTP/1.1 200 OK\r\n"
-                + "Content-Type: text/plain; charset=utf-8\r\n"
-                + "Content-Length: " + b.length + "\r\n"
-                + "Connection: close\r\n\r\n").getBytes("UTF-8"));
-        out.write(b);
-        out.flush();
-        s.close();
+        try {
+            byte[] b = body.getBytes("UTF-8");
+            OutputStream out = s.getOutputStream();
+            out.write(("HTTP/1.1 200 OK\r\n"
+                    + "Content-Type: text/plain; charset=utf-8\r\n"
+                    + "Content-Length: " + b.length + "\r\n"
+                    + "Connection: close\r\n\r\n").getBytes("UTF-8"));
+            out.write(b);
+            out.flush();
+        } catch (IOException ignored) {
+        } catch (Throwable ignored) {
+        } finally {
+            try { s.close(); } catch (Throwable ignored) { }
+        }
     }
 }
