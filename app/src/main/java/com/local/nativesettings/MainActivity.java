@@ -48,55 +48,67 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Generic system-settings trampoline and remote diagnostics agent for TV boxes.
+ * Settings entry picker for locked-down OTT TV boxes (Android 4.4 / API 19).
  *
- * Runs on Android 4.4 (API 19) / armeabi-v7a. Pure framework, no AndroidX.
+ * Some carrier firmwares replace com.android.settings with a stub, so the usual
+ * "just start ACTION_SETTINGS" trampoline lands on the stub. This app therefore
+ * never auto-launches: it shows a browsable list of candidate entries and lets
+ * the user pick one with the remote control.
  *
- * UI: opens native Settings by probing many vendor component names.
- * HTTP (port 8099), read-mostly, for driving the box without adb:
- *   GET /info                       device and system report
- *   GET /apps                       installed packages
- *   GET /ping                       liveness
- *   GET /cands                      settings candidate components
- *   GET /activities?pkg=PKG         all activities of a package (exported/enabled)
- *   GET /launch?cmp=pkg/cls         launch an arbitrary component, report result
- *   GET /start?action=ACTION        launch by intent action
+ * Views:
+ *   1. candidate list   - static vendor list + ACTION_SETTINGS resolvers + name scan
+ *   2. package list     - every installed package, system first
+ *   3. activity list    - every activity of a chosen package, tap to launch
  *
- * Source is pure ASCII on purpose so it survives any transport encoding.
+ * Remote HTTP (port 8099) mirrors the same capabilities:
+ *   /info /apps /cands /ping
+ *   /activities?pkg=PKG  /services?pkg=PKG
+ *   /launch?cmp=pkg/cls  /start?action=ACTION
+ *
+ * Source is pure ASCII on purpose (UI text via \\u escapes) so it survives any
+ * transport encoding.
  */
 public class MainActivity extends Activity {
 
     private static final int HTTP_PORT = 8099;
 
-    private LinearLayout root;
+    private LinearLayout listBox;
     private TextView status;
     private TextView output;
     private ScrollView outputScroll;
     private volatile boolean httpRunning = false;
 
-    private static final String S_TITLE = "\u7cfb\u7edf\u8bbe\u7f6e / \u8bbe\u5907\u8bca\u65ad";
-    private static final String S_B1 = "\u2460 \u6253\u5f00\u7cfb\u7edf\u8bbe\u7f6e\uff08\u81ea\u52a8\u63a2\u6d4b\uff09";
-    private static final String S_B2 = "\u2461 \u679a\u4e3e\u53ef\u7528\u8bbe\u7f6e\u5165\u53e3";
-    private static final String S_B3 = "\u2462 \u8bbe\u5907\u4fe1\u606f\uff08\u786c\u4ef6 + \u7cfb\u7edf\uff09";
-    private static final String S_B4 = "\u2463 \u5df2\u5b89\u88c5\u5e94\u7528\u6e05\u5355";
-    private static final String S_B5 = "\u2464 \u542f\u52a8\u5c40\u57df\u7f51\u4fe1\u606f\u63a5\u53e3 :" + HTTP_PORT;
-    private static final String S_B6 = "\u2465 \u6253\u5f00\u5f00\u53d1\u8005\u9009\u9879\uff08\u82e5\u5b58\u5728\uff09";
+    private static final String S_TITLE = "\u7cfb\u7edf\u8bbe\u7f6e\u5165\u53e3\u9009\u62e9\u5668";
+    private static final String S_HINT = "\u7528\u9065\u63a7\u5668\u9009\u4e00\u4e2a\u5165\u53e3\uff0c\u6309 OK \u6253\u5f00";
+    private static final String S_REFRESH = "\u5237\u65b0\u5019\u9009\u5165\u53e3";
+    private static final String S_ALLPKG = "\u5168\u90e8\u5305\uff08\u9010\u4e2a\u5c55\u5f00\uff09";
+    private static final String S_DEVI = "\u8bbe\u5907\u4fe1\u606f";
+    private static final String S_HTTP = "\u542f\u52a8\u5c40\u57df\u7f51\u63a5\u53e3 :" + HTTP_PORT;
+    private static final String S_BACK = "\u00ab \u8fd4\u56de\u5019\u9009\u5217\u8868";
+    private static final String S_APPS = "\u5df2\u5b89\u88c5\u5e94\u7528";
+    private static final String S_NONE = "\uff08\u6ca1\u6709\u627e\u5230\u4efb\u4f55\u5165\u53e3\uff09";
 
-    /** Common vendor settings entries, ordered by hit probability. */
+    /** Well-known vendor settings entries, ordered by hit probability. */
     private static final String[][] STATIC_CANDIDATES = {
             {"com.android.settings", "com.android.settings.Settings"},
             {"com.android.settings", "com.android.settings.SettingsActivity"},
             {"com.android.settings", "com.android.settings.MainSettings"},
             {"com.android.settings", "com.android.settings.SubSettings"},
             {"com.android.settings", "com.android.settings.HWSettings"},
+            {"com.android.settings", "com.android.settings.DeviceInfoSettings"},
+            {"com.android.settings", "com.android.settings.WifiSettings"},
             {"com.android.tv.settings", "com.android.tv.settings.MainSettings"},
             {"com.android.tv.settings", "com.android.tv.settings.TvSettingsActivity"},
             {"com.droidlogic.tvsettings", "com.droidlogic.tvsettings.MainActivity"},
             {"com.droidlogic.settings", "com.droidlogic.settings.MainActivity"},
+            {"com.droidlogic.otaupgrade", "com.droidlogic.otaupgrade.MainActivity"},
             {"com.amlogic.settings", "com.amlogic.settings.Settings"},
+            {"com.amlogic.promptuser", "com.amlogic.promptuser.MainActivity"},
             {"com.sumavision.settings", "com.sumavision.settings.Settings"},
             {"com.sumavision.settings", "com.sumavision.settings.MainActivity"},
             {"com.sumavision.tvsettings", "com.sumavision.tvsettings.Settings"},
+            {"com.sumavision.automatedtestingframework",
+                    "com.sumavision.automatedtestingframework.MainActivity"},
             {"com.wasu.settings", "com.wasu.settings.Settings"},
             {"cn.com.wasu.settings", "cn.com.wasu.settings.Settings"},
             {"com.hisense.settings", "com.hisense.settings.Settings"},
@@ -113,7 +125,8 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         buildUi();
-        probeAndLaunch();
+        // Never auto-launch: the stub settings must not be entered implicitly.
+        showCandidates();
     }
 
     // ------------------------------------------------------------------ UI
@@ -127,9 +140,9 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Color.parseColor("#101010"));
 
-        root = new LinearLayout(this);
+        LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(32), dp(24), dp(32), dp(24));
+        root.setPadding(dp(32), dp(20), dp(32), dp(24));
         scroll.addView(root, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -137,45 +150,59 @@ public class MainActivity extends Activity {
         title.setText(S_TITLE);
         title.setTextColor(Color.WHITE);
         title.setTextSize(26);
-        title.setPadding(0, 0, 0, dp(12));
+        title.setPadding(0, 0, 0, dp(6));
         root.addView(title);
+
+        TextView hint = new TextView(this);
+        hint.setText(S_HINT);
+        hint.setTextColor(Color.parseColor("#888888"));
+        hint.setTextSize(14);
+        hint.setPadding(0, 0, 0, dp(10));
+        root.addView(hint);
 
         status = new TextView(this);
         status.setTextColor(Color.parseColor("#8BC34A"));
         status.setTextSize(15);
-        status.setPadding(0, 0, 0, dp(16));
+        status.setPadding(0, 0, 0, dp(12));
         root.addView(status);
 
-        addButton(S_B1, new View.OnClickListener() {
-            public void onClick(View v) { probeAndLaunch(); }
-        });
-        addButton(S_B2, new View.OnClickListener() {
-            public void onClick(View v) { listCandidates(); }
-        });
-        addButton(S_B3, new View.OnClickListener() {
-            public void onClick(View v) { showDeviceInfo(); }
-        });
-        addButton(S_B4, new View.OnClickListener() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        root.addView(bar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        bar.addView(makeBarButton(S_REFRESH, new View.OnClickListener() {
+            public void onClick(View v) { showCandidates(); }
+        }));
+        bar.addView(makeBarButton(S_ALLPKG, new View.OnClickListener() {
             public void onClick(View v) { showPackages(); }
-        });
-        addButton(S_B5, new View.OnClickListener() {
+        }));
+        bar.addView(makeBarButton(S_DEVI, new View.OnClickListener() {
+            public void onClick(View v) { showDeviceInfo(); }
+        }));
+        bar.addView(makeBarButton(S_HTTP, new View.OnClickListener() {
             public void onClick(View v) { startHttpServer(); }
-        });
-        addButton(S_B6, new View.OnClickListener() {
-            public void onClick(View v) { openDeveloperOptions(); }
-        });
+        }));
+
+        // Dynamic list area.
+        listBox = new LinearLayout(this);
+        listBox.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams lbp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lbp.topMargin = dp(12);
+        root.addView(listBox, lbp);
 
         outputScroll = new ScrollView(this);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(420));
-        slp.topMargin = dp(16);
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(300));
+        slp.topMargin = dp(12);
         outputScroll.setLayoutParams(slp);
         outputScroll.setBackgroundColor(Color.parseColor("#1A1A1A"));
 
         output = new TextView(this);
-        output.setTextColor(Color.parseColor("#DDDDDD"));
-        output.setTextSize(13);
-        output.setPadding(dp(16), dp(16), dp(16), dp(16));
+        output.setTextColor(Color.parseColor("#CCCCCC"));
+        output.setTextSize(12);
+        output.setPadding(dp(12), dp(12), dp(12), dp(12));
         output.setTextIsSelectable(true);
         outputScroll.addView(output);
         root.addView(outputScroll);
@@ -183,17 +210,35 @@ public class MainActivity extends Activity {
         setContentView(scroll);
     }
 
-    private void addButton(String text, View.OnClickListener l) {
+    private Button makeBarButton(String text, View.OnClickListener l) {
         Button b = new Button(this);
         b.setText(text);
         b.setAllCaps(false);
-        b.setTextSize(16);
+        b.setTextSize(13);
         b.setFocusable(true);
         b.setOnClickListener(l);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins(dp(2), 0, dp(2), 0);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    /** A row in the dynamic list: full width, left aligned, focusable. */
+    private Button makeRow(String text, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(14);
+        b.setFocusable(true);
+        b.setSingleLine(true);
+        b.setPadding(dp(12), dp(10), dp(12), dp(10));
+        b.setOnClickListener(l);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dp(8);
-        root.addView(b, lp);
+        lp.bottomMargin = dp(4);
+        b.setLayoutParams(lp);
+        return b;
     }
 
     private void setStatus(final String s) {
@@ -202,28 +247,17 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void append(final String s) {
-        runOnUiThread(new Runnable() {
-            public void run() {
-                if (output != null) {
-                    output.append(s);
-                    if (outputScroll != null) {
-                        outputScroll.post(new Runnable() {
-                            public void run() { outputScroll.fullScroll(View.FOCUS_DOWN); }
-                        });
-                    }
-                }
-            }
-        });
+    private void clearList() {
+        if (listBox != null) listBox.removeAllViews();
     }
 
-    private void clearOutput() {
-        runOnUiThread(new Runnable() {
-            public void run() { if (output != null) output.setText(""); }
-        });
+    private static String shortName(String pkg, String cls) {
+        if (cls == null) return "?";
+        if (cls.startsWith(pkg + ".")) return cls.substring(pkg.length());
+        return cls;
     }
 
-    // --------------------------------------------------- settings probing
+    // --------------------------------------------------- component probing
 
     private boolean componentExists(ComponentName cn) {
         try {
@@ -262,19 +296,19 @@ public class MainActivity extends Activity {
             List<PackageInfo> pkgs = pm.getInstalledPackages(PackageManager.GET_ACTIVITIES);
             for (int i = 0; i < pkgs.size(); i++) {
                 PackageInfo pi = pkgs.get(i);
-                if (pi.packageName == null) continue;
+                if (pi.packageName == null || pi.activities == null) continue;
                 String low = pi.packageName.toLowerCase();
-                if (low.indexOf("setting") < 0 && low.indexOf("launcher") < 0) continue;
-                if (pi.activities == null) continue;
+                boolean interesting = low.indexOf("setting") >= 0
+                        || low.indexOf("config") >= 0
+                        || low.indexOf("engineer") >= 0
+                        || low.indexOf("factory") >= 0
+                        || low.indexOf("launcher") >= 0
+                        || low.indexOf("systemui") >= 0;
+                if (!interesting) continue;
                 for (int j = 0; j < pi.activities.length; j++) {
                     ActivityInfo ai = pi.activities[j];
                     if (!ai.exported || ai.name == null) continue;
-                    if (ai.name.endsWith(".Settings")
-                            || ai.name.indexOf("Setting") >= 0
-                            || ai.name.endsWith("MainSettings")
-                            || ai.name.endsWith("MainActivity")) {
-                        out.add(new ComponentName(pi.packageName, ai.name));
-                    }
+                    out.add(new ComponentName(pi.packageName, ai.name));
                 }
             }
         } catch (Throwable ignored) {
@@ -293,106 +327,168 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Launch on the UI thread and report whether it worked. Safe from any thread. */
-    private boolean startSync(final Intent intent) {
-        final boolean[] ok = new boolean[] { false };
-        final CountDownLatch latch = new CountDownLatch(1);
+    /** Launch and report; on success the new activity covers us. */
+    private void launchAndReport(ComponentName cn, Button btn) {
+        String label = cn.getPackageName() + "/" + shortName(cn.getPackageName(), cn.getClassName());
+        Intent i = new Intent();
+        i.setComponent(cn);
+        boolean ok = tryStart(i);
+        if (ok) {
+            setStatus("\u542f\u52a8\u6210\u529f: " + label);
+            if (btn != null) btn.setText("\u2713 " + label);
+        } else {
+            setStatus("\u542f\u52a8\u5931\u8d25: " + label);
+            if (btn != null) btn.setText("\u2717 " + label);
+        }
+    }
+
+    // -------------------------------------------------------------- views
+
+    /** View 1: candidate entries. */
+    private void showCandidates() {
         runOnUiThread(new Runnable() {
             public void run() {
-                try {
-                    Intent i = new Intent(intent);
-                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(i);
-                    ok[0] = true;
-                } catch (Throwable t) {
-                    ok[0] = false;
-                } finally {
-                    latch.countDown();
+                clearList();
+                List<ComponentName> cands = collectCandidates();
+                if (cands.isEmpty()) {
+                    TextView tv = new TextView(MainActivity.this);
+                    tv.setText(S_NONE);
+                    tv.setTextColor(Color.GRAY);
+                    tv.setTextSize(14);
+                    listBox.addView(tv);
+                } else {
+                    for (int i = 0; i < cands.size(); i++) {
+                        final ComponentName cn = cands.get(i);
+                        final String label = (i + 1) + ". "
+                                + cn.getPackageName() + "/"
+                                + shortName(cn.getPackageName(), cn.getClassName());
+                        final Button row = makeRow(label, null);
+                        row.setOnClickListener(new View.OnClickListener() {
+                            public void onClick(View v) { launchAndReport(cn, row); }
+                        });
+                        listBox.addView(row);
+                    }
                 }
+                setStatus("\u5019\u9009\u5165\u53e3: " + cands.size() + " \u4e2a");
             }
         });
-        try {
-            latch.await(6, TimeUnit.SECONDS);
-        } catch (InterruptedException ignored) {
-        }
-        return ok[0];
     }
 
-    private void probeAndLaunch() {
-        setStatus("probing settings entries ...");
-        List<ComponentName> cands = collectCandidates();
-        if (cands.isEmpty()) {
-            setStatus("no settings entry found; showing diagnostics");
-            showDeviceInfo();
-            return;
-        }
-        for (int i = 0; i < cands.size(); i++) {
-            ComponentName cn = cands.get(i);
-            Intent in = new Intent();
-            in.setComponent(cn);
-            if (tryStart(in)) {
-                setStatus("opened: " + cn.flattenToShortString());
-                return;
-            }
-        }
-        String[] actions = {
-                Settings.ACTION_SETTINGS,
-                Settings.ACTION_WIFI_SETTINGS,
-                Settings.ACTION_DEVICE_INFO_SETTINGS,
-        };
-        for (int i = 0; i < actions.length; i++) {
-            if (tryStart(new Intent(actions[i]))) {
-                setStatus("opened via action: " + actions[i]);
-                return;
-            }
-        }
-        setStatus("all " + cands.size() + " entries rejected; showing diagnostics");
-        showDeviceInfo();
-    }
+    /** View 2: every installed package, system first, tap to expand. */
+    private void showPackages() {
+        runOnUiThread(new Runnable() {
+            public void run() {
+                clearList();
+                listBox.addView(makeRow(S_BACK, new View.OnClickListener() {
+                    public void onClick(View v) { showCandidates(); }
+                }));
 
-    private void listCandidates() {
-        clearOutput();
-        StringBuilder sb = new StringBuilder();
-        sb.append("=== candidates ===\n");
-        List<ComponentName> cands = collectCandidates();
-        if (cands.isEmpty()) {
-            sb.append("(none)\n");
-        } else {
-            for (int i = 0; i < cands.size(); i++) {
-                ComponentName cn = cands.get(i);
-                sb.append(String.format("%2d. %s/%s\n", i + 1, cn.getPackageName(), cn.getClassName()));
-            }
-        }
-        append(sb.toString());
-        setStatus("candidates: " + cands.size());
-    }
-
-    private void openDeveloperOptions() {
-        String[] actions = {
-                "android.settings.APPLICATION_DEVELOPMENT_SETTINGS",
-                Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS,
-        };
-        for (int i = 0; i < actions.length; i++) {
-            try {
-                if (tryStart(new Intent(actions[i]))) {
-                    setStatus("opened dev options: " + actions[i]);
+                List<PackageInfo> all;
+                try {
+                    all = new ArrayList<PackageInfo>(
+                            getPackageManager().getInstalledPackages(PackageManager.GET_ACTIVITIES));
+                } catch (Throwable t) {
+                    setStatus("enum failed: " + t);
                     return;
                 }
-            } catch (Throwable ignored) {
+                Collections.sort(all, new Comparator<PackageInfo>() {
+                    public int compare(PackageInfo a, PackageInfo b) {
+                        boolean sa = a.applicationInfo != null
+                                && (a.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+                        boolean sb = b.applicationInfo != null
+                                && (b.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+                        if (sa != sb) return sa ? -1 : 1;
+                        return a.packageName.compareToIgnoreCase(b.packageName);
+                    }
+                });
+
+                int count = 0;
+                for (int i = 0; i < all.size(); i++) {
+                    final PackageInfo pi = all.get(i);
+                    int n = pi.activities == null ? 0 : pi.activities.length;
+                    if (n == 0) continue;
+                    boolean system = pi.applicationInfo != null
+                            && (pi.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+                    final String pkg = pi.packageName;
+                    String label = (system ? "[S] " : "[U] ") + pkg + "  (" + n + ")";
+                    Button row = makeRow(label, null);
+                    row.setOnClickListener(new View.OnClickListener() {
+                        public void onClick(View v) { showPackageActivities(pkg); }
+                    });
+                    listBox.addView(row);
+                    count++;
+                }
+                setStatus("\u53ef\u5c55\u5f00\u7684\u5305: " + count);
             }
-        }
-        try {
-            Intent in = new Intent();
-            in.setComponent(new ComponentName("com.android.settings",
-                    "com.android.settings.SubSettings"));
-            in.putExtra(":settings:show_fragment", "com.android.settings.DevelopmentSettings");
-            if (tryStart(in)) {
-                setStatus("opened dev options via SubSettings");
-                return;
+        });
+    }
+
+    /** View 3: all activities of one package, tap to launch. */
+    private void showPackageActivities(final String pkg) {
+        runOnUiThread(new Runnable() {
+            public void run() {
+                clearList();
+                listBox.addView(makeRow(S_BACK, new View.OnClickListener() {
+                    public void onClick(View v) { showPackages(); }
+                }));
+
+                TextView head = new TextView(MainActivity.this);
+                head.setText(pkg);
+                head.setTextColor(Color.parseColor("#8BC34A"));
+                head.setTextSize(16);
+                head.setPadding(dp(8), dp(8), dp(8), dp(8));
+                listBox.addView(head);
+
+                ActivityInfo[] acts = null;
+                try {
+                    acts = getPackageManager().getPackageInfo(
+                            pkg, PackageManager.GET_ACTIVITIES).activities;
+                } catch (Throwable t) {
+                    setStatus("pkginfo failed: " + t);
+                }
+                if (acts == null || acts.length == 0) {
+                    TextView tv = new TextView(MainActivity.this);
+                    tv.setText("(no activities)");
+                    tv.setTextColor(Color.GRAY);
+                    tv.setTextSize(14);
+                    listBox.addView(tv);
+                    setStatus("0 activities");
+                    return;
+                }
+
+                for (int i = 0; i < acts.length; i++) {
+                    final ActivityInfo ai = acts[i];
+                    if (ai.name == null) continue;
+                    final ComponentName cn = new ComponentName(pkg, ai.name);
+                    String flags = (ai.exported ? "E" : "-") + (ai.enabled ? "N" : "D");
+                    String label = flags + " " + shortName(pkg, ai.name);
+                    final Button row = makeRow(label, null);
+                    row.setOnClickListener(new View.OnClickListener() {
+                        public void onClick(View v) { launchAndReport(cn, row); }
+                    });
+                    listBox.addView(row);
+                }
+                setStatus(pkg + ": " + acts.length + " activities");
             }
-        } catch (Throwable ignored) {
-        }
-        setStatus("developer options entry unavailable");
+        });
+    }
+
+    private void showDeviceInfo() {
+        runOnUiThread(new Runnable() {
+            public void run() {
+                clearList();
+                String rep;
+                try {
+                    rep = buildDeviceReport();
+                } catch (Throwable t) {
+                    StringWriter sw = new StringWriter();
+                    t.printStackTrace(new PrintWriter(sw));
+                    rep = "collect failed:\n" + sw.toString();
+                }
+                if (output != null) output.setText(rep);
+                setStatus("\u8bbe\u5907\u4fe1\u606f\uff08\u53ef\u957f\u6309\u590d\u5236\uff09");
+            }
+        });
     }
 
     // -------------------------------------------------------- device info
@@ -463,7 +559,6 @@ public class MainActivity extends Activity {
         sb.append("DISPLAY     : ").append(Build.DISPLAY).append('\n');
         sb.append("TAGS        : ").append(Build.TAGS).append('\n');
         sb.append("TYPE        : ").append(Build.TYPE).append('\n');
-        sb.append("HOST        : ").append(Build.HOST).append('\n');
         sb.append("ID          : ").append(Build.ID).append('\n');
         try {
             Object serial = Build.class.getField("SERIAL").get(null);
@@ -489,7 +584,6 @@ public class MainActivity extends Activity {
             am.getMemoryInfo(mi);
             sb.append("Total       : ").append(mi.totalMem / (1024 * 1024)).append(" MB\n");
             sb.append("Avail       : ").append(mi.availMem / (1024 * 1024)).append(" MB\n");
-            sb.append("LowMemory   : ").append(mi.lowMemory).append('\n');
             sb.append("HeapMax     : ").append(Runtime.getRuntime().maxMemory() / (1024 * 1024)).append(" MB\n");
         } catch (Throwable t) {
             sb.append("  err: ").append(String.valueOf(t)).append('\n');
@@ -529,11 +623,8 @@ public class MainActivity extends Activity {
             }
         } catch (Throwable ignored) { }
 
-        sb.append("\n=== KERNEL (/proc/version) ===\n");
+        sb.append("\n=== KERNEL ===\n");
         sb.append(readFileHead("/proc/version", 4));
-
-        sb.append("\n=== CPUINFO (head) ===\n");
-        sb.append(readFileHead("/proc/cpuinfo", 24));
 
         sb.append("\n=== PACKAGES ===\n");
         try {
@@ -554,47 +645,6 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
 
-    private void showDeviceInfo() {
-        setStatus("device info (long-press to copy)");
-        clearOutput();
-        String rep;
-        try {
-            rep = buildDeviceReport();
-        } catch (Throwable t) {
-            StringWriter sw = new StringWriter();
-            t.printStackTrace(new PrintWriter(sw));
-            rep = "collect failed:\n" + sw.toString();
-        }
-        append(rep);
-        append("\nOpen button 5, then browse http://" + getIp() + ":" + HTTP_PORT + "/info\n");
-    }
-
-    private void showPackages() {
-        setStatus("installed packages");
-        clearOutput();
-        try {
-            List<PackageInfo> all = new ArrayList<PackageInfo>(
-                    getPackageManager().getInstalledPackages(0));
-            Collections.sort(all, new Comparator<PackageInfo>() {
-                public int compare(PackageInfo a, PackageInfo b) {
-                    return a.packageName.compareToIgnoreCase(b.packageName);
-                }
-            });
-            StringBuilder sb = new StringBuilder();
-            for (int i = 0; i < all.size(); i++) {
-                PackageInfo pi = all.get(i);
-                boolean system = pi.applicationInfo != null
-                        && (pi.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
-                sb.append(system ? "[S] " : "[U] ")
-                        .append(String.format("%-42s", pi.packageName))
-                        .append(' ').append(String.valueOf(pi.versionName)).append('\n');
-            }
-            append(sb.toString());
-        } catch (Throwable t) {
-            append("enum failed: " + String.valueOf(t) + "\n");
-        }
-    }
-
     // -------------------------------------------------------- http server
 
     private void startHttpServer() {
@@ -610,8 +660,6 @@ public class MainActivity extends Activity {
                     ss = new ServerSocket(HTTP_PORT);
                     httpRunning = true;
                     setStatus("http running: http://" + ip + ":" + HTTP_PORT + "/info");
-                    append("\n[HTTP] listening 0.0.0.0:" + HTTP_PORT + "\n");
-                    append("[HTTP] /info /apps /cands /activities?pkg= /launch?cmp= /start?action= /ping\n");
                     while (true) {
                         Socket s = ss.accept();
                         try {
@@ -689,6 +737,30 @@ public class MainActivity extends Activity {
             sb.append("ERR ").append(String.valueOf(t)).append('\n');
         }
         return sb.toString();
+    }
+
+    private boolean startSync(final Intent intent) {
+        final boolean[] ok = new boolean[] { false };
+        final CountDownLatch latch = new CountDownLatch(1);
+        runOnUiThread(new Runnable() {
+            public void run() {
+                try {
+                    Intent i = new Intent(intent);
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                    ok[0] = true;
+                } catch (Throwable t) {
+                    ok[0] = false;
+                } finally {
+                    latch.countDown();
+                }
+            }
+        });
+        try {
+            latch.await(6, TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {
+        }
+        return ok[0];
     }
 
     private void handleHttp(Socket s) {
@@ -787,8 +859,6 @@ public class MainActivity extends Activity {
             out.write(b);
             out.flush();
             try { s.shutdownOutput(); } catch (Throwable ignored) { }
-            // Drain whatever the peer still had queued, otherwise close() emits RST
-            // and the tail of our response can be discarded.
             try {
                 s.setSoTimeout(400);
                 byte[] drain = new byte[1024];
