@@ -23,7 +23,7 @@ object ProjectSetting {
     const val APP_NAME = "nativesettings"
 
     const val VERSION_MAJOR = 2
-    const val VERSION_MINOR = 3
+    const val VERSION_MINOR = 4
     const val VERSION_PATCH = 0
 
     const val PROJECT_MIN_SDK = 19
