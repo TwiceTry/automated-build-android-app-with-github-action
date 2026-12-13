@@ -24,9 +24,9 @@ object ProjectSetting {
 
     const val VERSION_MAJOR = 2
     const val VERSION_MINOR = 2
-    const val VERSION_PATCH = 8
+    const val VERSION_PATCH = 9
 
-    const val PROJECT_MIN_SDK = 21
+    const val PROJECT_MIN_SDK = 19
     const val PROJECT_COMPILE_SDK = 36
 
     // Setup Publish Setting
