@@ -401,16 +401,14 @@ public class MainActivity extends Activity {
     }
 
     private String getAbi() {
+        // API 19 compatible: Build.CPU_ABI is deprecated but always present.
         try {
-            String[] abis = Build.SUPPORTED_ABIS;
-            if (abis != null && abis.length > 0) {
-                StringBuilder sb = new StringBuilder();
-                for (int i = 0; i < abis.length; i++) {
-                    if (i > 0) sb.append(", ");
-                    sb.append(abis[i]);
-                }
-                return sb.toString();
+            String abi = Build.CPU_ABI;
+            String abi2 = Build.CPU_ABI2;
+            if (abi2 != null && abi2.length() > 0 && !"unknown".equals(abi2)) {
+                return abi + ", " + abi2;
             }
+            return abi;
         } catch (Throwable ignored) {
         }
         return "?";
@@ -488,8 +486,8 @@ public class MainActivity extends Activity {
         sb.append("\n=== STORAGE ===\n");
         try {
             StatFs data = new StatFs(Environment.getDataDirectory().getPath());
-            long total = (long) data.getBlockCount() * data.getBlockSize();
-            long avail = (long) data.getAvailableBlocks() * data.getBlockSize();
+            long total = (long) data.getBlockCount() * (long) data.getBlockSize();
+            long avail = (long) data.getAvailableBlocks() * (long) data.getBlockSize();
             sb.append("Data total  : ").append(total / (1024 * 1024)).append(" MB\n");
             sb.append("Data avail  : ").append(avail / (1024 * 1024)).append(" MB\n");
         } catch (Throwable t) {
