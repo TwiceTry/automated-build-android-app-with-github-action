@@ -23,10 +23,7 @@ android {
         versionCode = ProjectSetting.PROJECT_VERSION_CODE
         versionName = ProjectSetting.PROJECT_VERSION_NAME
 
-        multiDexEnabled = true
-        vectorDrawables.useSupportLibrary = true
 
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
     }
 
@@ -81,9 +78,6 @@ android {
 }
 
 dependencies {
-
-    implementation(libs.androidx.appcompat)
-    implementation(libs.material)
 
     testImplementation(libs.junit)
 }
